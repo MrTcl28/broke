@@ -1,5 +1,4 @@
 import "server-only";
-import { ownerMatches, redbarkData } from "@/lib/providers/redbark";
 import type { CountryCode, InvestmentTransaction, RemovedTransaction, Transaction, TransactionStream } from "plaid";
 import { categoryKey, plaid, PLAID_COUNTRIES } from "@/lib/plaid";
 import { akahuTokens } from "@/lib/providers";
@@ -16,7 +15,7 @@ export const ITEM_COLS = "id, user_id, access_token, cursor, provider";
 // One connection, whichever service it comes through. Each writes the same accounts and transactions tables.
 // The made-up bank (api/demo-bank) has nothing to fetch.
 export const DEMO_TOKEN = "access-sandbox-demo-";
-export const syncItem = (item: Item) => item.access_token?.startsWith(DEMO_TOKEN) ? Promise.resolve({ added: 0, modified: 0, removed: 0 }) : (item.provider === "redbark" ? syncRedbark(item) : item.provider === "akahu" ? syncAkahu(item) : isFeed(item.provider) ? syncFeed(item, item.provider) : syncPlaid(item as PlaidItem));
+export const syncItem = (item: Item) => item.access_token?.startsWith(DEMO_TOKEN) ? Promise.resolve({ added: 0, modified: 0, removed: 0 }) : (item.provider === "redbark" ? Promise.reject(new Error("Use the dedicated Redbark sync button to resume progress.")) : item.provider === "akahu" ? syncAkahu(item) : isFeed(item.provider) ? syncFeed(item, item.provider) : syncPlaid(item as PlaidItem));
 
 // Pulls accounts, transactions (cursor-based), recurring streams and investment holdings for one Plaid item.
 async function syncPlaid(item: PlaidItem) {
@@ -372,14 +371,28 @@ export async function linkFeed(userId: string, id: FeedId, ref: string, institut
 }
 
 // Writes any provider's accounts and rows the same way: new rows get the user's rules, seen rows keep their edits.
-async function saveFeed(item: Item, accounts: FeedAccount[] | ReturnType<typeof toAccount>[], feed: FeedTxn[]) {
+export async function saveFeed(item: Item, accounts: FeedAccount[] | ReturnType<typeof toAccount>[], feed: FeedTxn[], checkpoint = true) {
   const db = createAdminClient();
-  const { data: saved, error: acctErr } = await db
-    .from("accounts")
-    .upsert((accounts as FeedAccount[]).map((a) => ({ ...a, user_id: item.user_id, item_id: item.id })), { onConflict: "plaid_account_id" })
-    .select("id, plaid_account_id");
+  // Group partial rows by their column set so a missing balance never becomes
+  // an explicit null when PostgREST combines an array of upsert records.
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const a of accounts as FeedAccount[]) {
+    const row: Record<string, unknown> = { ...a, user_id: item.user_id, item_id: item.id };
+    if (item.provider === "redbark") {
+      if (a.current_balance === null) delete row.current_balance;
+      if (a.available_balance === null) delete row.available_balance;
+    }
+    const columns = Object.keys(row).sort().join(",");
+    groups.set(columns, [...(groups.get(columns) ?? []), row]);
+  }
+  for (const rows of groups.values()) {
+    const { error } = await db.from("accounts").upsert(rows, { onConflict: "plaid_account_id" });
+    if (error) throw error;
+  }
+  const { data: saved, error: acctErr } = await db.from("accounts").select("id, plaid_account_id").eq("item_id", item.id).eq("user_id", item.user_id);
   if (acctErr) throw acctErr;
   const accountId = new Map((saved ?? []).map((a) => [a.plaid_account_id, a.id]));
+  if (item.provider === "redbark" && feed.some(t => !accountId.has(t.account_ref))) throw new Error("An imported account is missing. Retry the Redbark sync.");
   const txns = feed.filter((t) => accountId.has(t.account_ref));
   const row = ({ account_ref, ...t }: FeedTxn) => ({ ...t, user_id: item.user_id, account_id: accountId.get(account_ref)! });
 
@@ -410,23 +423,9 @@ async function saveFeed(item: Item, accounts: FeedAccount[] | ReturnType<typeof 
     const { error } = await db.from("transactions").upsert(c.map(row), { onConflict: "plaid_transaction_id" });
     if (error) throw error;
   }
-  await db.from("plaid_items").update({ cursor: new Date().toISOString(), last_synced_at: new Date().toISOString(), status: "ok", error: null }).eq("id", item.id);
+  if (checkpoint) {
+    const { error } = await db.from("plaid_items").update({ cursor: new Date().toISOString(), last_synced_at: new Date().toISOString(), status: "ok", error: null }).eq("id", item.id);
+    if (error) throw error;
+  }
   return { added: fresh.length, modified: seen.length, removed: 0 };
-}
-
-// The single server key belongs only to the explicitly configured login. Never claim it by first sign-in.
-export async function syncRedbark(item: Item) {
-  const db = createAdminClient();
-  const { data, error } = await db.auth.admin.getUserById(item.user_id);
-  if (error || !ownerMatches(data.user?.email)) throw new Error("This login is not the configured Redbark owner.");
-  const key = process.env.REDBARK_API_KEY;
-  if (!key) throw new Error("Redbark API key is missing from Netlify.");
-  const start = new Date().toISOString();
-  const { accounts, txns, skipped } = await redbarkData(key, syncSince(item));
-  const unique = [...new Map(txns.map(t => [t.plaid_transaction_id, t])).values()];
-  const result = await saveFeed(item, accounts, unique);
-  // Start-of-request watermark avoids skipping transactions arriving while the import was running.
-  const { error: updateError } = await db.from("plaid_items").update({ cursor: start }).eq("id", item.id).eq("user_id", item.user_id);
-  if (updateError) throw new Error("Could not save the Redbark sync checkpoint. Retry safely.");
-  return { ...result, accounts: accounts.length, skipped };
 }

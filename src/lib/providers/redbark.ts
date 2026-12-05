@@ -6,6 +6,40 @@ export type RedbarkAccount = { id: string; connection: string; category: string;
 export type RedbarkBalance = { account: string; current: Money; available: Money; freshness: string | null };
 export type RedbarkTransaction = { id: string; account: string; status: string; date: string; description: string; amount: Money; merchant_name: string | null };
 const BASE = "https://api.redbark.com/v2/";
+export class RedbarkError extends Error {
+  status: number;
+  retryAt: string | null;
+  constructor(message: string, status: number, retryAt: string | null = null) {
+    super(message); this.status = status; this.retryAt = retryAt;
+  }
+}
+export function retryTime(headers: Headers, now = Date.now()) {
+  const after = headers.get("retry-after");
+  const reset = Number(headers.get("x-ratelimit-reset"));
+  const time = after && /^\d+(\.\d+)?$/.test(after) ? now + Number(after) * 1000 : after ? Date.parse(after) : NaN;
+  const epoch = reset > 1e12 ? reset : reset > 1e9 ? reset * 1000 : NaN;
+  return new Date(Math.max(now + 1000, Number.isFinite(time) ? time : Number.isFinite(epoch) ? epoch : now + 60000)).toISOString();
+}
+export async function readPage<T>(path: string, key: string, f: typeof fetch = fetch) {
+  const url = pageUrl(path);
+  const step = url.pathname.split("/").at(-1) || "request";
+  let res: Response;
+  try {
+    res = await f(url.href, { headers: { Authorization: `Bearer ${key}`, "Redbark-Version": "2026-10-01.wattle" }, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20000) });
+  } catch { throw new RedbarkError(`Redbark ${step} request timed out or could not connect. Progress is saved; try again later.`, 502); }
+  if (!res.ok) {
+    const message = res.status === 429 ? `Redbark rate limit reached while reading ${step}. Progress is saved.` : res.status === 401 || res.status === 403 ? `Redbark rejected ${step} access. Check the API key, permissions and plan.` : `Redbark ${step} request failed (${res.status}). Progress is saved.`;
+    throw new RedbarkError(message, res.status, res.status === 429 ? retryTime(res.headers) : null);
+  }
+  const body = await res.json() as { data?: T[]; next_page_url?: string | null };
+  if (!Array.isArray(body.data) || (body.next_page_url != null && typeof body.next_page_url !== "string")) throw new RedbarkError(`Unexpected Redbark ${step} response.`, 502);
+  if (body.next_page_url) {
+    const next = pageUrl(body.next_page_url);
+    if (next.pathname !== url.pathname || next.href === url.href) throw new RedbarkError("Unexpected Redbark pagination destination.", 502);
+  }
+  const nextAllowedAt = new Date(Math.max(Date.now() + 3000, res.headers.get("x-ratelimit-remaining") === "0" ? Date.parse(retryTime(res.headers)) : 0)).toISOString();
+  return { data: body.data, next: body.next_page_url ?? null, nextAllowedAt };
+}
 export const ownerMatches = (email?: string | null, owner = process.env.REDBARK_OWNER_EMAIL) => !!email && !!owner?.trim() && email.toLowerCase() === owner.trim().toLowerCase();
 
 export function major(m: Money): number | null {
