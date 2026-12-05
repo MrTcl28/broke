@@ -13,7 +13,7 @@ export async function POST() {
   if (!user) return NextResponse.json({ error: "Not signed in" }, { status: 401 });
 
   const db = createAdminClient();
-  const { data: items } = await db.from("plaid_items").select(ITEM_COLS).eq("user_id", user.id);
+  const { data: items } = await db.from("plaid_items").select(ITEM_COLS).eq("user_id", user.id).neq("provider", "redbark");
 
   // On real banks, nothing from Plaid's test banks stays: a test connection can't sync here anyway. It goes, with its
   // accounts and transactions (cascade), and so do the plan and reviews worked out while it was there.

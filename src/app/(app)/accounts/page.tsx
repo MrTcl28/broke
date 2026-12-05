@@ -1,3 +1,5 @@
+import { RedbarkSync } from "@/components/RedbarkSync";
+import { ownerMatches } from "@/lib/providers/redbark";
 import { Banknote, BarChart3, Bitcoin, Car, CreditCard, Gem, HandCoins, House, Landmark, type LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { AccountEdit } from "@/components/AccountEdit";
@@ -82,6 +84,7 @@ export default async function Accounts() {
       <div className="flex gap-2 items-start flex-wrap">
         <Link href="/accounts/add" className="btn-primary">Add account</Link>
         {!!items.length && <SyncButton />}
+        {!!process.env.REDBARK_API_KEY && ownerMatches(user?.email) && <RedbarkSync />}
       </div>
 
       {!!all.length && (

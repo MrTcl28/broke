@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import { accountRow, transactionRow, major, ownerMatches, pageUrl, list, redbarkData } from "./redbark.ts";
+
+assert.equal(major({ amount: -1250, currency: "aud" }), -12.5);
+assert.equal(major({ amount: 1250, currency: "jpy" }), 1250);
+assert.throws(() => major({ amount: 1.2, currency: "aud" }));
+assert.equal(ownerMatches("owner@example.com", " OWNER@example.com "), true);
+assert.equal(ownerMatches("other@example.com", "owner@example.com"), false);
+assert.equal(ownerMatches("owner@example.com", ""), false);
+const account = { id: "acct_test", connection: "conn_test", category: "banking", name: "Bank", nickname: null, type: "CREDIT_CARD", account_number: "***1234", currency: "aud", status: "available" };
+const balance = { account: account.id, current: { amount: -3456, currency: "aud" }, available: null, freshness: "fresh" };
+assert.equal(accountRow(account, balance).current_balance, 34.56);
+assert.equal(accountRow(account, balance).type, "credit");
+const txn = { id: "txn_test", account: account.id, date: "2026-12-01", status: "posted", description: "Shop", merchant_name: "Shop", amount: { amount: -1250, currency: "aud" } };
+assert.equal(transactionRow(txn).amount, 12.5);
+assert.equal(transactionRow({ ...txn, amount: { amount: 100000, currency: "aud" } }).amount, -1000);
+assert.equal(transactionRow(txn).plaid_transaction_id, transactionRow(txn).plaid_transaction_id);
+assert.throws(() => pageUrl("https://attacker.example/v2/accounts"));
+assert.throws(() => pageUrl("http://api.redbark.com/v2/accounts"));
+let calls = 0;
+const mock: typeof fetch = async (url, init) => {
+  calls++;
+  assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer test-key");
+  assert.equal(init?.redirect, "error");
+  const u = new URL(String(url));
+  const data = u.pathname.endsWith("accounts") ? [account] : u.pathname.endsWith("balances") ? [balance] : [txn, { ...txn, id: "pending", status: "pending" }];
+  return Response.json({ data, next_page_url: null });
+};
+const result = await redbarkData("test-key", "2026-01-01", mock);
+assert.equal(result.accounts.length, 1);
+assert.equal(result.txns.length, 1);
+assert.equal(calls, 3);
+await assert.rejects(() => list("accounts", "test-key", async () => Response.json({ data: [], next_page_url: "https://attacker.example/" })), /pagination/);
+await assert.rejects(() => list("accounts", "test-key", async () => new Response("private data", { status: 403 })), /API access/);
+let pages = 0;
+const paged = await list<number>("accounts", "test-key", async () => Response.json({ data: [++pages], next_page_url: pages === 1 ? "https://api.redbark.com/v2/accounts?page=two" : null }));
+assert.deepEqual(paged, [1, 2]);
+console.log("Redbark: mapping, ownership, pending exclusion, pagination and key isolation passed.");
